@@ -1,0 +1,132 @@
+rules_version = '2';
+
+// ============================================================================
+//  REGRAS DE SEGURANÇA — Canal de Relatos (RNF02)
+//
+//  Como o site é estático (GitHub Pages), são ESTAS regras que protegem os dados.
+//
+//  Coleções:
+//   • relatos/{protocolo}              PRIVADA. Qualquer pessoa pode CRIAR (com validação);
+//                                      só administradora lê, atualiza e exclui.
+//   • relatos/{protocolo}/atualizacoes PRIVADA. Histórico de quem mudou o quê (RF08).
+//   • consulta_publica/{protocolo}     Lida APENAS por protocolo (get). Listar é proibido.
+//                                      Não contém o conteúdo do relato.
+//   • admins/{uid}                     Quem tem um documento aqui é administradora.
+//                                      Criado manualmente no console; o site só lê o próprio.
+//
+//  ATENÇÃO: o padrão do protocolo e a mensagem inicial abaixo devem ser iguais aos de js/util.js.
+// ============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- funções auxiliares ----------
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function protocoloOk(p) {
+      return p.matches('^[A-HJ-NP-Z2-9]{12}$');
+    }
+    function situacaoOk(s) {
+      return s in ['recebido', 'em_analise', 'concluido'];
+    }
+    function classificacaoOk(c) {
+      return c in ['nao_classificado', 'baixa', 'media', 'alta'];
+    }
+    function textoAte(v, max) {
+      return v is string && v.size() <= max;
+    }
+    function contatoOk(c) {
+      return c is map
+        && c.keys().hasOnly(['nome', 'telefone', 'email'])
+        && textoAte(c.get('nome', ''), 120)
+        && textoAte(c.get('telefone', ''), 40)
+        && textoAte(c.get('email', ''), 160);
+    }
+    function relatoOk(d, protocolo) {
+      return d.keys().hasOnly(['protocolo', 'tipoEnvio', 'categoria', 'descricao', 'dataAproximada',
+                               'local', 'contato', 'situacao', 'classificacao', 'criadoEm'])
+        && d.keys().hasAll(['protocolo', 'tipoEnvio', 'categoria', 'descricao',
+                            'situacao', 'classificacao', 'criadoEm'])
+        && d.protocolo == protocolo
+        && d.tipoEnvio in ['anonimo', 'identificado']
+        && d.categoria in ['assedio_moral', 'assedio_sexual', 'discriminacao', 'outra']
+        && d.descricao is string && d.descricao.size() >= 10 && d.descricao.size() <= 5000
+        && (!('dataAproximada' in d) || textoAte(d.dataAproximada, 40))
+        && (!('local' in d) || textoAte(d.local, 200))
+        && (!('contato' in d) || (d.tipoEnvio == 'identificado' && contatoOk(d.contato)))
+        && d.situacao == 'recebido'
+        && d.classificacao == 'nao_classificado'
+        && d.criadoEm == request.time;
+    }
+
+    // ---------- administradoras ----------
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // ---------- relatos (privado) ----------
+    match /relatos/{protocolo} {
+      allow read: if isAdmin();
+
+      // Criação pública, só junto com o registro de consulta (gravados no mesmo lote).
+      allow create: if protocoloOk(protocolo)
+        && relatoOk(request.resource.data, protocolo)
+        && existsAfter(/databases/$(database)/documents/consulta_publica/$(protocolo));
+
+      // Administradora só altera situação, classificação e data da atualização.
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['situacao', 'classificacao', 'atualizadoEm'])
+        && situacaoOk(request.resource.data.situacao)
+        && classificacaoOk(request.resource.data.classificacao);
+
+      allow delete: if isAdmin();
+
+      // Histórico de atualizações (RF08): quem fez, quando e o quê.
+      match /atualizacoes/{atualizacaoId} {
+        allow read: if isAdmin();
+        allow create: if isAdmin()
+          && request.resource.data.keys().hasOnly(['situacao', 'classificacao', 'mensagem',
+                                                   'adminUid', 'adminEmail', 'criadoEm'])
+          && situacaoOk(request.resource.data.situacao)
+          && classificacaoOk(request.resource.data.classificacao)
+          && textoAte(request.resource.data.mensagem, 500)
+          && request.resource.data.adminUid == request.auth.uid
+          && request.resource.data.adminEmail == request.auth.token.email
+          && request.resource.data.criadoEm == request.time;
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---------- consulta pública (somente por protocolo) ----------
+    match /consulta_publica/{protocolo} {
+      allow get: if protocoloOk(protocolo);   // leitura individual
+      allow list: if false;                   // nunca listar
+
+      allow create: if protocoloOk(protocolo)
+        && request.resource.data.keys().hasOnly(['protocolo', 'situacao', 'mensagem', 'atualizadoEm'])
+        && request.resource.data.keys().hasAll(['protocolo', 'situacao', 'mensagem', 'atualizadoEm'])
+        && request.resource.data.protocolo == protocolo
+        && request.resource.data.situacao == 'recebido'
+        && request.resource.data.mensagem == 'Seu relato foi recebido e ainda não foi analisado.'
+        && request.resource.data.atualizadoEm == request.time
+        && existsAfter(/databases/$(database)/documents/relatos/$(protocolo));
+
+      allow update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['protocolo', 'situacao', 'mensagem', 'atualizadoEm'])
+        && request.resource.data.protocolo == resource.data.protocolo
+        && situacaoOk(request.resource.data.situacao)
+        && textoAte(request.resource.data.mensagem, 500);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- todo o resto: negado ----------
+    match /{outro=**} {
+      allow read, write: if false;
+    }
+  }
+}
